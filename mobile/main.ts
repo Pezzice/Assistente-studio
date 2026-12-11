@@ -5,7 +5,8 @@ import { commitmentsFromFile, type CalendarFile } from "@/lib/calendar-file";
 import { fetchAgenda, fetchGrades, fetchLessons, login } from "@/lib/classeviva";
 import { addDays, dayLabel, mondayOf, romeParts, romeToIso, toMinutes, todayInRome, weekday } from "@/lib/dates";
 import { planWeek } from "@/lib/planner";
-import type { BlockKind, BlockStatus, CarryOver, StudentData, StudyBlock, WeekPlan } from "@/lib/types";
+import { coherentLessons } from "@/lib/topics";
+import type { AgendaItem, BlockKind, BlockStatus, PastBlock, StudentData, StudyBlock, WeekPlan } from "@/lib/types";
 import "./styles.css";
 
 /**
@@ -34,9 +35,11 @@ const kindLabel: Record<BlockKind, string> = {
   interrogazione: "Interrogazione",
   compito: "Compiti",
   recupero: "Recupero",
-  ripasso: "Nuovi argomenti",
+  ripasso: "Ripasso",
 };
-const statusLabel: Record<BlockStatus, string> = { completo: "Completo", parziale: "Parziale", "non fatto": "Non fatto" };
+const statusLabel: Record<BlockStatus, string> = { completo: "Fatto", parziale: "In parte", "non fatto": "Non fatto" };
+const statusIcon: Record<BlockStatus, string> = { completo: "✓", parziale: "½", "non fatto": "✗" };
+const CLASSEVIVA_URL = "https://web.spaggiari.eu/";
 
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -100,21 +103,19 @@ function saveSnapshots(plan: WeekPlan, today: string) {
   writeJson(KEYS.snapshots, snap);
 }
 
-/** Blocks of the last 7 days marked "non fatto" (all of it) or "parziale" (half) are rescheduled. */
-function carryOver(today: string): CarryOver[] {
+/**
+ * What was planned on the last 14 days with the answer given (null = no answer).
+ * The planner credits work done and plans again the rest: no answer counts as not done.
+ */
+function history(today: string): PastBlock[] {
   const f = feedback();
-  const out: CarryOver[] = [];
+  const out: PastBlock[] = [];
   for (const [date, blocks] of Object.entries(snapshots())) {
-    if (date >= today || date < addDays(today, -7)) continue;
+    if (date > today || date < addDays(today, -14)) continue;
     for (const b of blocks) {
-      const st = f[blockKey(b)];
-      if (st !== "non fatto" && st !== "parziale") continue;
-      const len = toMinutes(b.end) - toMinutes(b.start);
-      out.push({
-        subject: b.subject,
-        minutes: st === "non fatto" ? len : Math.ceil(len / 2 / 15) * 15,
-        reason: `Da recuperare: ${st} ${shortDate(date)} (${kindLabel[b.kind].toLowerCase()})`,
-      });
+      const status = f[blockKey(b)] ?? null;
+      if (date === today && !status) continue;
+      out.push({ ...b, status });
     }
   }
   return out;
@@ -131,22 +132,29 @@ function computePlan(cache: Cache, weekStart: string, today: string): WeekPlan {
       )
     : [];
   return planWeek(
-    { grades: cache.grades, agenda: cache.agenda, lessons: cache.lessons, commitments, goals, carryOver: weekStart === currentMonday() ? carryOver(today) : [] },
+    { grades: cache.grades, agenda: cache.agenda, lessons: cache.lessons, commitments, goals, history: history(today) },
     weekStart,
     today,
   );
 }
 
-/** Current-week plan with past days taken from the snapshots. */
+/** Week plan; for the current week the days from today on are remembered, to be confirmed later. */
 function weekPlan(cache: Cache, weekStart: string): WeekPlan {
   const today = todayInRome();
   const plan = computePlan(cache, weekStart, today);
-  if (weekStart === currentMonday()) {
-    saveSnapshots(plan, today);
-    const snap = snapshots();
-    for (const d of plan.days) if (d.date < today && snap[d.date]) d.blocks = snap[d.date];
-  }
+  if (weekStart === currentMonday()) saveSnapshots(plan, today);
   return plan;
+}
+
+/** Blocks already over (last 7 days, and today's that have ended) still without an answer. */
+function toConfirm(today: string): StudyBlock[] {
+  const f = feedback();
+  const now = romeParts(new Date()).minutes;
+  return Object.entries(snapshots())
+    .filter(([date]) => date <= today && date >= addDays(today, -7))
+    .flatMap(([, blocks]) => blocks)
+    .filter((b) => !f[blockKey(b)] && (b.date < today || toMinutes(b.end) <= now))
+    .sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start));
 }
 
 // ---------- refresh with progress ----------
@@ -241,22 +249,28 @@ async function refresh(s: Settings) {
 
 let view: View = "home";
 let weekStart = currentMonday();
+let selectedDay = todayInRome();
 
-function blockHtml(b: StudyBlock, today: string, withFeedback: boolean) {
+function confirmHtml(b: StudyBlock, f: BlockStatus | undefined) {
+  return `<div class="confirm" role="group" aria-label="Com'è andata?">${(["completo", "parziale", "non fatto"] as BlockStatus[])
+    .map(
+      (st) =>
+        `<button data-key="${esc(blockKey(b))}" data-status="${st}" class="st-${st.replace(" ", "-")}${f === st ? " on" : ""}" aria-pressed="${f === st}"><span aria-hidden="true">${statusIcon[st]}</span>${statusLabel[st]}</button>`,
+    )
+    .join("")}</div>`;
+}
+
+function blockHtml(b: StudyBlock, today: string, opts: { confirm?: boolean; now?: boolean } = {}) {
   const f = feedback()[blockKey(b)];
-  const canConfirm = withFeedback && b.date <= today;
-  return `<div class="block k-${b.kind}${f ? ` fb-${f.replace(" ", "-")}` : ""}">
-    <div class="block-head"><span class="time">${b.start}–${b.end}</span><span class="tag">${kindLabel[b.kind]}</span></div>
+  const past = b.date < today;
+  const canConfirm = (opts.confirm ?? true) && b.date <= today;
+  const note = past && !f ? `<p class="pending-note">Senza risposta: lo riprogrammo come non svolto</p>` : "";
+  return `<div class="block k-${b.kind}${f ? ` fb-${f.replace(" ", "-")}` : ""}${opts.now ? " now" : ""}">
+    <div class="block-head"><span class="time">${b.start}–${b.end}</span><span class="tag">${kindLabel[b.kind]}</span>${b.rescheduled ? `<span class="tag again">Riprogrammato</span>` : ""}</div>
     <div class="subject">${esc(b.subject)}</div>
     <div class="reason">${esc(b.reason)}</div>
-    ${b.topics.length ? `<details><summary>Argomenti da ripassare</summary><ul>${b.topics.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></details>` : ""}
-    ${
-      canConfirm
-        ? `<div class="confirm" role="group" aria-label="Com'è andata?">${(["completo", "parziale", "non fatto"] as BlockStatus[])
-            .map((st) => `<button data-key="${esc(blockKey(b))}" data-status="${st}" class="${f === st ? "on" : ""}">${statusLabel[st]}</button>`)
-            .join("")}</div>`
-        : ""
-    }
+    ${b.kind === "compito" ? `<a class="cv-link" href="${CLASSEVIVA_URL}">Vedi i compiti su ClasseViva ↗</a>` : ""}
+    ${canConfirm ? confirmHtml(b, f) : ""}${note}
   </div>`;
 }
 
@@ -269,14 +283,37 @@ function dayHtml(day: WeekPlan["days"][number], today: string) {
     ...day.commitments
       .filter((c) => !c.allDay)
       .map((c) => ({ at: c.start, html: `<div class="commitment"><span class="time">${c.start}–${c.end}</span>${esc(c.title)}</div>` })),
-    ...day.blocks.map((b) => ({ at: b.start, html: blockHtml(b, today, true) })),
+    ...day.blocks.map((b) => ({ at: b.start, html: blockHtml(b, today) })),
   ]
     .sort((a, b) => a.at.localeCompare(b.at))
     .map((x) => x.html)
     .join("");
-  const empty = day.blocks.length === 0 && day.date >= today ? `<p class="empty">Nessuno studio previsto</p>` : "";
-  const cls = `day${day.date === today ? " today" : ""}${day.date < today ? " past" : ""}`;
-  return `<article class="${cls}"><h2>${dayLabel(day.date)}</h2>${allDay}${items}${empty}</article>`;
+  const empty = day.blocks.length === 0 ? `<p class="empty">${day.date < today ? "Nessuno studio era previsto" : "Nessuno studio previsto"}</p>` : "";
+  return `<article class="day${day.date === today ? " today" : ""}"><h2>${dayLabel(day.date)}</h2>${allDay}${items}${empty}</article>`;
+}
+
+/** Homework grouped by due date: subjects only, the details are on ClasseViva. */
+function homeworkHtml(agenda: AgendaItem[], from: string, to: string, today: string) {
+  const byDate = new Map<string, string[]>();
+  for (const a of agenda.filter((a) => a.kind === "compito" && a.date >= from && a.date <= to).sort((a, b) => a.date.localeCompare(b.date))) {
+    const list = byDate.get(a.date) ?? [];
+    if (!list.some((x) => x.toLowerCase() === a.subject.toLowerCase())) list.push(a.subject);
+    byDate.set(a.date, list);
+  }
+  if (!byDate.size) return `<p class="empty card-empty">Nessun compito segnato su ClasseViva.</p>`;
+  const when = (d: string) => (d === today ? "Oggi" : d === addDays(today, 1) ? "Domani" : "");
+  return `<ul class="hw">${[...byDate.entries()]
+    .map(
+      ([d, subjects]) => `<li><div class="hw-date">${when(d) ? `<b>${when(d)}</b>` : ""}<span>${shortDate(d)}</span></div><div class="chips">${subjects.map((x) => `<span class="chip">${esc(x)}</span>`).join("")}</div></li>`,
+    )
+    .join("")}</ul>
+    <a class="cv-button" href="${CLASSEVIVA_URL}">Apri ClasseViva per il dettaglio dei compiti ↗</a>`;
+}
+
+function testsHtml(tests: AgendaItem[], emptyText: string) {
+  return tests.length
+    ? `<ul class="tests">${tests.map((t) => `<li><div class="test-head"><span class="tag-${t.kind}">${t.kind === "verifica" ? "Verifica" : "Interrogazione"}</span><span class="time">${shortDate(t.date)}</span></div><strong>${esc(t.subject)}</strong>${t.text ? `<span class="reason">${esc(t.text)}</span>` : ""}</li>`).join("")}</ul>`
+    : `<p class="empty card-empty">${emptyText}</p>`;
 }
 
 function progressSummary(plan: WeekPlan, today: string) {
@@ -284,20 +321,24 @@ function progressSummary(plan: WeekPlan, today: string) {
   const due = plan.days.filter((d) => d.date <= today).flatMap((d) => d.blocks);
   if (!due.length) return "";
   const count = (st: BlockStatus) => due.filter((b) => f[blockKey(b)] === st).length;
-  const open = due.filter((b) => !f[blockKey(b)]).length;
-  return `<p class="sub">Fin qui: ${count("completo")} completi, ${count("parziale")} parziali, ${count("non fatto")} non fatti${open ? `, ${open} da confermare` : ""}</p>`;
+  return `<div class="score">
+    <span class="s-ok">✓ ${count("completo")}</span><span class="s-half">½ ${count("parziale")}</span><span class="s-ko">✗ ${count("non fatto")}</span><span class="s-open">? ${due.filter((b) => !f[blockKey(b)]).length}</span>
+  </div>`;
 }
 
 function homeView(cache: Cache) {
   const today = todayInRome();
   const plan = weekPlan(cache, currentMonday());
   const todayPlan = plan.days.find((d) => d.date === today);
-  const h = romeParts(new Date()).minutes / 60;
+  const now = romeParts(new Date()).minutes;
+  const h = now / 60;
   const hello = h < 13 ? "Buongiorno" : h < 18 ? "Buon pomeriggio" : "Buonasera";
   const tests = cache.agenda
     .filter((a) => (a.kind === "verifica" || a.kind === "interrogazione") && a.date >= today && a.date <= addDays(today, 7))
     .sort((a, b) => a.date.localeCompare(b.date));
   const blocks = todayPlan?.blocks ?? [];
+  const next = blocks.find((b) => toMinutes(b.end) > now);
+  const pending = toConfirm(today).filter((b) => b.date < today);
   return `
     <section class="hero">
       <p class="eyebrow">${dayLabel(today)}</p>
@@ -305,56 +346,80 @@ function homeView(cache: Cache) {
       <blockquote class="quote">${esc(phraseOfTheDay(today))}</blockquote>
     </section>
     <div class="stats">
-      <div class="stat"><b>${blocks.length}</b><span>blocchi oggi</span></div>
+      <div class="stat"><b>${blocks.length}</b><span>attività oggi</span></div>
       <div class="stat"><b>${hours(blocks.reduce((t, b) => t + toMinutes(b.end) - toMinutes(b.start), 0))} h</b><span>di studio</span></div>
-      <div class="stat"><b>${tests.length}</b><span>prove in 7 giorni</span></div>
+      <div class="stat${tests.length ? " warn" : ""}"><b>${tests.length}</b><span>prove in 7 giorni</span></div>
     </div>
+    ${
+      pending.length
+        ? `<section class="pending"><h2>Com'è andata? <span class="count">${pending.length}</span></h2>
+          <p class="hint">Se non rispondi, queste attività vengono riprogrammate come non svolte.</p>
+          ${pending.map((b) => `<div class="pending-item"><p class="pending-when">${shortDate(b.date)} · ${b.start}</p>${blockHtml(b, today)}</div>`).join("")}</section>`
+        : ""
+    }
     <section>
       <h2>Oggi</h2>
       ${
         blocks.length
-          ? `${blocks.map((b) => blockHtml(b, today, true)).join("")}`
-          : `<p class="empty">Oggi niente studio in programma. Goditi la giornata.</p>`
+          ? blocks.map((b) => blockHtml(b, today, { now: b === next })).join("")
+          : `<p class="empty card-empty">Oggi niente studio in programma. Goditi la giornata.</p>`
       }
     </section>
     <section>
-      <h2>Prossimi 7 giorni</h2>
-      ${
-        tests.length
-          ? `<ul class="tests">${tests.map((t) => `<li><span class="tag-${t.kind}">${t.kind === "verifica" ? "Verifica" : "Interrogazione"}</span> <strong>${esc(t.subject)}</strong> · ${shortDate(t.date)}${t.text ? `<br><span class="reason">${esc(t.text)}</span>` : ""}</li>`).join("")}</ul>`
-          : `<p class="empty">Nessuna verifica o interrogazione in arrivo.</p>`
-      }
+      <h2>Compiti da consegnare</h2>
+      ${homeworkHtml(cache.agenda, addDays(today, 1), addDays(today, 7), today)}
+    </section>
+    <section>
+      <h2>Verifiche e interrogazioni</h2>
+      ${testsHtml(tests, "Nessuna verifica o interrogazione nei prossimi 7 giorni.")}
     </section>`;
+}
+
+function subjectsHtml(plan: WeekPlan) {
+  return `<div class="subject-cards">${plan.subjects
+    .map((s) => {
+      const pct = s.average === null ? 0 : Math.max(0, Math.min(100, (s.average / 10) * 100));
+      const goal = s.target === null ? null : (s.target / 10) * 100;
+      return `<div class="subject-card${s.gap > 0 ? " below" : ""}">
+        <div class="sc-head"><strong>${esc(s.subject)}</strong><span class="avg">${fmtGrade(s.average)}</span></div>
+        <div class="bar"><div class="bar-fill" style="width:${pct}%"></div>${goal !== null ? `<div class="bar-goal" style="left:${goal}%"></div>` : ""}</div>
+        <div class="sc-foot"><span>Obiettivo ${fmtGrade(s.target)}</span><span>${s.nextTest ? `${s.nextTest.kind} ${shortDate(s.nextTest.date)}` : ""}</span></div>
+      </div>`;
+    })
+    .join("")}</div>`;
 }
 
 function weekView(cache: Cache) {
   const today = todayInRome();
   const plan = weekPlan(cache, weekStart);
   const minutes = plan.days.flatMap((d) => d.blocks).reduce((t, b) => t + toMinutes(b.end) - toMinutes(b.start), 0);
-  const subjects = plan.subjects
-    .map(
-      (s) => `<tr class="${s.gap > 0 ? "below" : ""}"><td>${esc(s.subject)}</td><td class="num">${fmtGrade(s.average)}</td><td class="num">${fmtGrade(s.target)}</td><td>${s.nextTest ? `${shortDate(s.nextTest.date)} · ${s.nextTest.kind}` : "–"}</td></tr>`,
-    )
+  if (!plan.days.some((d) => d.date === selectedDay)) selectedDay = plan.days.some((d) => d.date === today) ? today : weekStart;
+  const day = plan.days.find((d) => d.date === selectedDay)!;
+  const f = feedback();
+  const strip = plan.days
+    .map((d) => {
+      const [wd, n] = dayLabel(d.date).split(" ");
+      const open = d.date <= today && d.blocks.some((b) => !f[blockKey(b)]);
+      return `<button data-day="${d.date}" class="${d.date === selectedDay ? "on" : ""}${d.date === today ? " is-today" : ""}${d.date < today ? " is-past" : ""}">
+        <span class="wd">${esc(wd.slice(0, 3))}</span><span class="dn">${esc(n)}</span><span class="dots">${d.blocks.length ? `${d.blocks.length}` : "·"}${open ? `<i class="dot-open"></i>` : ""}</span></button>`;
+    })
     .join("");
   return `
     <header class="top">
-      <div>
-        <p class="eyebrow">Piano di studio</p>
-        <h1>Settimana dal ${shortDate(weekStart)}</h1>
-        <p class="sub">${hours(minutes)} ore di studio in ${plan.days.filter((d) => d.blocks.length).length} giorni</p>
-        ${weekStart === currentMonday() ? progressSummary(plan, today) : ""}
-      </div>
+      <p class="eyebrow">Piano di studio</p>
+      <h1>Settimana dal ${shortDate(weekStart)}</h1>
+      <p class="sub">${hours(minutes)} ore di studio in ${plan.days.filter((d) => d.blocks.length).length} giorni</p>
+      ${weekStart === currentMonday() ? progressSummary(plan, today) : ""}
       <nav class="weeknav">
-        <button data-week="-7">← Prec.</button>
-        <button data-week="0">Oggi</button>
-        <button data-week="7">Succ. →</button>
+        <button data-week="-7" aria-label="Settimana precedente">←</button>
+        <button data-week="0">Questa settimana</button>
+        <button data-week="7" aria-label="Settimana successiva">→</button>
       </nav>
     </header>
-    ${plan.unmet.length ? `<section class="unmet"><h2>Non ci sta tutto</h2><ul>${plan.unmet.map((u) => `<li><strong>${esc(u.subject)}</strong>: mancano ${u.minutes} minuti (${esc(u.reason)})</li>`).join("")}</ul></section>` : ""}
-    <section class="days">${plan.days.map((d) => dayHtml(d, today)).join("")}</section>
-    <section class="subjects"><h2>Materie</h2><div class="table-wrap"><table>
-      <thead><tr><th>Materia</th><th class="num">Media</th><th class="num">Obiettivo</th><th>Prossima prova</th></tr></thead>
-      <tbody>${subjects}</tbody></table></div></section>`;
+    <nav class="daystrip" aria-label="Giorni">${strip}</nav>
+    ${plan.unmet.length ? `<section class="unmet"><h2>Non ci sta tutto</h2><ul>${plan.unmet.map((u) => `<li><strong>${esc(u.subject)}</strong>: mancano ${u.minutes} minuti</li>`).join("")}</ul></section>` : ""}
+    <section class="days">${dayHtml(day, today)}</section>
+    <section class="subjects"><h2>Materie</h2>${subjectsHtml(plan)}</section>`;
 }
 
 function nextWeekView(cache: Cache) {
@@ -362,36 +427,30 @@ function nextWeekView(cache: Cache) {
   const start = addDays(currentMonday(), 7);
   const end = addDays(start, 6);
   const plan = computePlan(cache, start, today);
-  const inWeek = cache.agenda.filter((a) => a.date >= start && a.date <= end).sort((a, b) => a.date.localeCompare(b.date));
-  const tests = inWeek.filter((a) => a.kind === "verifica" || a.kind === "interrogazione");
-  const homework = inWeek.filter((a) => a.kind === "compito");
+  const tests = cache.agenda
+    .filter((a) => a.date >= start && a.date <= end && (a.kind === "verifica" || a.kind === "interrogazione"))
+    .sort((a, b) => a.date.localeCompare(b.date));
   const minutes = plan.days.flatMap((d) => d.blocks).reduce((t, b) => t + toMinutes(b.end) - toMinutes(b.start), 0);
   const perSubject = new Map<string, number>();
   for (const b of plan.days.flatMap((d) => d.blocks)) {
     perSubject.set(b.subject, (perSubject.get(b.subject) ?? 0) + toMinutes(b.end) - toMinutes(b.start));
   }
+  const max = Math.max(1, ...perSubject.values());
   return `
     <p class="eyebrow">Riepilogo</p>
     <h1>Settimana prossima</h1>
     <p class="sub">dal ${shortDate(start)} al ${shortDate(end)} · ${hours(minutes)} ore di studio previste</p>
-    <section class="tests-box">
-      <h2>Verifiche e interrogazioni</h2>
-      ${
-        tests.length
-          ? `<ul class="tests">${tests.map((t) => `<li><span class="tag-${t.kind}">${t.kind === "verifica" ? "Verifica" : "Interrogazione"}</span> <strong>${esc(t.subject)}</strong> · ${shortDate(t.date)}${t.text ? `<br><span class="reason">${esc(t.text)}</span>` : ""}</li>`).join("")}</ul>`
-          : `<p class="empty">Nessuna verifica o interrogazione segnata su ClasseViva.</p>`
-      }
-    </section>
-    ${homework.length ? `<section><h2>Compiti da consegnare</h2><ul class="tests">${homework.map((t) => `<li><strong>${esc(t.subject)}</strong> · ${shortDate(t.date)}${t.text ? `<br><span class="reason">${esc(t.text)}</span>` : ""}</li>`).join("")}</ul></section>` : ""}
+    <section><h2>Verifiche e interrogazioni</h2>${testsHtml(tests, "Nessuna verifica o interrogazione segnata su ClasseViva.")}</section>
+    <section><h2>Compiti da consegnare</h2>${homeworkHtml(cache.agenda, start, end, today)}</section>
     <section>
       <h2>Tempo per materia</h2>
       ${
         perSubject.size
-          ? `<div class="table-wrap"><table><tbody>${[...perSubject.entries()]
+          ? `<div class="bars">${[...perSubject.entries()]
               .sort((a, b) => b[1] - a[1])
-              .map(([s, m]) => `<tr><td>${esc(s)}</td><td class="num">${hours(m)} h</td></tr>`)
-              .join("")}</tbody></table></div>`
-          : `<p class="empty">Nessun blocco previsto per ora.</p>`
+              .map(([s, m]) => `<div class="bar-row"><span>${esc(s)}</span><div class="bar"><div class="bar-fill" style="width:${(m / max) * 100}%"></div></div><b>${hours(m)} h</b></div>`)
+              .join("")}</div>`
+          : `<p class="empty card-empty">Nessuna attività prevista per ora.</p>`
       }
     </section>
     <section>
@@ -400,13 +459,29 @@ function nextWeekView(cache: Cache) {
         .map(
           (d) => `<div class="mini-day"><strong>${dayLabel(d.date)}</strong>${
             d.blocks.length
-              ? `<ul>${d.blocks.map((b) => `<li><span class="time">${b.start}</span> ${esc(b.subject)} <span class="tag-small k-${b.kind}">${kindLabel[b.kind]}</span></li>`).join("")}</ul>`
+              ? `<ul>${d.blocks.map((b) => `<li><span class="time">${b.start}</span> <span class="mini-subject">${esc(b.subject)}</span> <span class="tag-small k-${b.kind}">${kindLabel[b.kind]}</span></li>`).join("")}</ul>`
               : `<p class="empty">Libero</p>`
           }</div>`,
         )
         .join("")}
-      <p class="hint">Il piano della settimana prossima si aggiorna con i nuovi voti e i compiti che arrivano.</p>
+      <p class="hint">Il piano della settimana prossima si aggiorna con i nuovi voti, i compiti e le attività non svolte.</p>
     </section>`;
+}
+
+function topicCheckHtml(cache: Cache | null) {
+  if (!cache?.lessons.length) return "";
+  const names = [...goals.map((g) => g.subject), ...cache.grades.map((g) => g.subject)];
+  const { report } = coherentLessons(cache.lessons, names);
+  return `<section class="settings check">
+    <h2>Controllo argomenti delle lezioni</h2>
+    <p class="hint">Gli argomenti non sono mostrati nell'app: servono a decidere quando ripassare. Qui il controllo che ogni argomento sia della materia giusta.</p>
+    <ul class="check-list">
+      <li><b>${report.ok}</b> coerenti con la materia</li>
+      <li><b>${report.generic}</b> non sono argomenti nuovi (verifiche, correzioni, assemblee…): ignorati</li>
+      <li><b>${report.moved.length}</b> scritti sotto un'altra materia: contati per quella giusta</li>
+    </ul>
+    ${report.moved.length ? `<details><summary>Dettaglio</summary><ul>${report.moved.map((m) => `<li>${shortDate(m.date)}: da ${esc(m.from)} a ${esc(m.to)}</li>`).join("")}</ul></details>` : ""}
+  </section>`;
 }
 
 function settingsView(current: Settings | null, message = "") {
@@ -429,7 +504,8 @@ function settingsView(current: Settings | null, message = "") {
       </label>
       <p class="hint">Le credenziali restano solo su questo telefono, nella memoria protetta.</p>
       <button type="submit">Salva e aggiorna</button>
-    </form>`;
+    </form>
+    ${topicCheckHtml(loadCache())}`;
 }
 
 const svg = (d: string) =>
@@ -476,7 +552,7 @@ function bind(settings: Settings | null) {
   app.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((b) =>
     b.addEventListener("click", () => {
       view = b.dataset.view as View;
-      if (view === "week") weekStart = currentMonday();
+      if (view === "week") (weekStart = currentMonday()), (selectedDay = todayInRome());
       render();
       window.scrollTo(0, 0);
     }),
@@ -485,6 +561,13 @@ function bind(settings: Settings | null) {
     b.addEventListener("click", () => {
       const n = Number(b.dataset.week);
       weekStart = n === 0 ? currentMonday() : addDays(weekStart, n);
+      selectedDay = n === 0 ? todayInRome() : weekStart;
+      render();
+    }),
+  );
+  app.querySelectorAll<HTMLButtonElement>("[data-day]").forEach((b) =>
+    b.addEventListener("click", () => {
+      selectedDay = b.dataset.day!;
       render();
     }),
   );

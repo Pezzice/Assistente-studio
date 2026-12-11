@@ -77,13 +77,17 @@ export type StudentData = {
   lessons: Lesson[];
   commitments: Commitment[];
   goals: Goal[];
-  /** Work left over from blocks marked "parziale" or "non fatto" */
-  carryOver?: CarryOver[];
+  /**
+   * Blocks planned on earlier days (and today's already confirmed ones) with Gabriele's answer.
+   * Work marked "completo" is credited, "parziale" counts half, "non fatto" or no answer counts
+   * nothing: what is missing is planned again.
+   */
+  history?: PastBlock[];
 };
 
-export type CarryOver = { subject: string; minutes: number; reason: string };
-
 export type BlockStatus = "completo" | "parziale" | "non fatto";
+
+export type PastBlock = StudyBlock & { status: BlockStatus | null };
 
 export type BlockKind = "verifica" | "interrogazione" | "compito" | "recupero" | "ripasso";
 
@@ -94,7 +98,10 @@ export type StudyBlock = {
   subject: string;
   kind: BlockKind;
   reason: string;
-  topics: string[];
+  /** Same id for every block of the same piece of work (a test, homework, the week's recovery…) */
+  demandId?: string;
+  /** Planned earlier and not done (or not confirmed): planned again */
+  rescheduled?: boolean;
 };
 
 export type SubjectStatus = {
@@ -106,7 +113,7 @@ export type SubjectStatus = {
   lastGrade: number | null;
   /** Mean of the last 2 grades minus mean of the earlier ones; positive = improving */
   trend: number | null;
-  /** Lessons with a topic in the last 7 days, since the last test */
+  /** Lessons with a new topic (checked against the subject) in the last 7 days, since the last test */
   newTopics: number;
 };
 

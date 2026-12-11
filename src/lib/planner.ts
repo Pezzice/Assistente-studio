@@ -1,11 +1,12 @@
 import { addDays, dayLabel, daysBetween, romeParts, toHHMM, toMinutes, weekday } from "./dates";
 import { afterSchool, freeDayWindows, timetable, weekdayStudyEnd } from "@/config/timetable";
+import { coherentLessons, normalizeSubject } from "./topics";
 import type {
-  AgendaItem,
   BlockKind,
+  BlockStatus,
   DayPlan,
   Grade,
-  Lesson,
+  PastBlock,
   PlannerSettings,
   StudentData,
   StudyBlock,
@@ -14,6 +15,8 @@ import type {
   TimeWindow,
   WeekPlan,
 } from "./types";
+
+export { normalizeSubject };
 
 /** Study windows derived from the timetable: from the end of school plus travel and lunch until the evening. */
 export function windowsFromTimetable(days: SchoolDay[]): TimeWindow[][] {
@@ -42,13 +45,16 @@ export const defaultSettings: PlannerSettings = {
   minutesPerHomework: 45,
   prepDays: 4,
   maxBlocksPerSubjectPerDay: 2,
-  newTopicsThreshold: 3,
-  maxReviewBlocksPerWeek: 3,
+  newTopicsThreshold: 2,
+  maxReviewBlocksPerWeek: 4,
 };
 
 type Interval = { start: number; end: number };
 
 type Demand = {
+  id: string;
+  /** Planned before and not done */
+  rescheduled?: boolean;
   subject: string;
   kind: BlockKind;
   minutes: number;
@@ -58,28 +64,6 @@ type Demand = {
   reason: string;
   priority: number;
 };
-
-// Order matters: "Scienze motorie" is Motoria, "Disegno e storia dell'arte" is Arte
-const SUBJECT_KEYS: [RegExp, string][] = [
-  [/motori/, "motoria"],
-  [/arte|disegno/, "arte"],
-  [/italian/, "italiano"],
-  [/latin/, "latino"],
-  [/ingles|english/, "inglese"],
-  [/matemat/, "matematica"],
-  [/fisic/, "fisica"],
-  [/scienz/, "scienze"],
-  [/stori|geograf/, "storia"],
-  [/religion/, "religione"],
-  [/alternativ/, "alternativa"],
-  [/civic/, "civica"],
-];
-
-/** Canonical subject key, so "LINGUA E CULTURA LATINA" and "Latino" match. */
-export function normalizeSubject(s: string): string {
-  const t = s.trim().toLowerCase().replace(/\s+/g, " ");
-  return SUBJECT_KEYS.find(([re]) => re.test(t))?.[1] ?? t;
-}
 
 /** Next school day after `date` that has a lesson of `subject`, within 7 days. */
 function nextLessonDay(subject: string, date: string, days: SchoolDay[]): string | null {
@@ -147,29 +131,14 @@ export function subjectStatuses(data: StudentData, today: string): SubjectStatus
     .sort((a, b) => b.gap - a.gap || a.subject.localeCompare(b.subject));
 }
 
-/** Topics covered in class since the last past test of the subject (max 6, newest first). */
-export function recentTopics(subject: string, lessons: Lesson[], agenda: AgendaItem[], before: string): string[] {
-  const key = normalizeSubject(subject);
-  const lastTest = agenda
-    .filter(
-      (a) =>
-        normalizeSubject(a.subject) === key &&
-        (a.kind === "verifica" || a.kind === "interrogazione") &&
-        a.date < before,
-    )
-    .map((a) => a.date)
-    .sort()
-    .at(-1);
-  const since = lastTest ?? addDays(before, -21);
-  const topics: string[] = [];
-  for (const l of [...lessons].sort((a, b) => b.date.localeCompare(a.date))) {
-    if (normalizeSubject(l.subject) !== key || l.date < since || l.date >= before) continue;
-    const t = l.topic.trim();
-    if (t && !topics.includes(t)) topics.push(t);
-    if (topics.length >= 6) break;
-  }
-  return topics;
+/** Minutes of work credited by an answer: all, half (rounded to 15 min) or nothing. */
+export function creditedMinutes(minutes: number, status: BlockStatus | null): number {
+  if (status === "completo") return minutes;
+  if (status === "parziale") return Math.ceil(minutes / 2 / 15) * 15;
+  return 0;
 }
+
+const blockLength = (b: StudyBlock) => toMinutes(b.end) - toMinutes(b.start);
 
 function subtract(intervals: Interval[], cut: Interval): Interval[] {
   const out: Interval[] = [];
@@ -209,6 +178,9 @@ function commitmentsByDay(data: StudentData, days: string[]) {
   return { byDay, busy };
 }
 
+/** "l'ultima lezione" / "le ultime 3 lezioni" */
+const lastLessons = (n: number) => (n === 1 ? "l'ultima lezione" : `le ultime ${n} lezioni`);
+
 const fmt = (n: number) => String(Math.round(n * 100) / 100).replace(".", ",");
 
 /**
@@ -241,10 +213,12 @@ export function adaptiveLoad(st: SubjectStatus, s: PlannerSettings) {
   return { recovery, testMinutes, notes };
 }
 
-function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string, weekEnd: string, s: PlannerSettings): Demand[] {
+function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string, weekStart: string, s: PlannerSettings): Demand[] {
+  const weekEnd = addDays(weekStart, 6);
   const demands: Demand[] = [];
   const gapOf = (subject: string) => statuses.find((x) => normalizeSubject(x.subject) === normalizeSubject(subject))?.gap ?? 0;
   const horizon = addDays(weekEnd, s.prepDays); // tests early next week are prepared this week
+  const homework = new Map<string, Demand>();
 
   for (const a of data.agenda) {
     if (a.date <= from || a.date > horizon) continue;
@@ -252,6 +226,7 @@ function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string
     if (a.kind === "verifica" || a.kind === "interrogazione") {
       const label = a.kind === "verifica" ? "Verifica" : "Interrogazione";
       demands.push({
+        id: `ag:${a.id}`,
         subject: a.subject,
         kind: a.kind,
         minutes: a.kind === "verifica" ? s.minutesPerTest : s.minutesPerOralTest,
@@ -261,15 +236,21 @@ function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string
         priority: 100 - until * 5 + gapOf(a.subject) * 10,
       });
     } else if (a.kind === "compito") {
-      demands.push({
+      // One block per subject and due date; the details stay on ClasseViva
+      const id = `cp:${a.date}|${normalizeSubject(a.subject)}`;
+      if (homework.has(id)) continue;
+      const d: Demand = {
+        id,
         subject: a.subject,
         kind: "compito",
         minutes: s.minutesPerHomework,
         deadline: a.date,
         earliest: addDays(a.date, -3),
-        reason: `Compiti per ${dayLabel(a.date)}${a.text ? `: ${a.text}` : ""}`,
+        reason: `Compiti per ${dayLabel(a.date)} · il dettaglio è su ClasseViva`,
         priority: 80 - until * 5,
-      });
+      };
+      homework.set(id, d);
+      demands.push(d);
     }
   }
 
@@ -280,11 +261,13 @@ function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string
     const st = statusOf(d.subject);
     if (st && (d.kind === "verifica" || d.kind === "interrogazione")) {
       d.minutes = Math.max(s.blockMinutes, d.minutes + adaptiveLoad(st, s).testMinutes);
+      if (st.newTopics > 0) d.reason += ` · ripassa ${lastLessons(st.newTopics)}`;
     }
   }
 
   const ripasso: Demand[] = [];
   for (const st of statuses) {
+    const key = normalizeSubject(st.subject);
     const { recovery, notes } = adaptiveLoad(st, s);
     if (recovery > 0) {
       const base =
@@ -292,55 +275,97 @@ function buildDemands(data: StudentData, statuses: SubjectStatus[], from: string
           ? `Media ${fmt(st.average ?? 0)} contro obiettivo ${fmt(st.target ?? 0)}`
           : `Media ${st.average !== null ? fmt(st.average) : "–"}`;
       demands.push({
+        id: `rec:${weekStart}|${key}`,
         subject: st.subject,
         kind: "recupero",
         minutes: recovery * s.blockMinutes,
         deadline: addDays(weekEnd, 1),
         earliest: from,
-        reason: [base, ...notes].join(" · "),
+        reason: [base, ...notes, ...(st.newTopics ? [`ripassa ${lastLessons(st.newTopics)}`] : [])].join(" · "),
         priority: st.gap * 20 + recovery * 5,
       });
       continue;
     }
-    // Consolidate new topics when no test is coming and the subject is on track
-    const testSoon = demands.some((d) => normalizeSubject(d.subject) === normalizeSubject(st.subject) && d.kind !== "recupero");
+    // Review the topics of the last lessons when no test is coming and the subject is on track:
+    // one block from 2 new topics, two from 5
+    const testSoon = demands.some((d) => normalizeSubject(d.subject) === key && d.kind !== "recupero");
     if (st.newTopics >= s.newTopicsThreshold && !testSoon) {
       ripasso.push({
+        id: `rip:${weekStart}|${key}`,
         subject: st.subject,
         kind: "ripasso",
-        minutes: s.blockMinutes,
+        minutes: (st.newTopics >= 5 ? 2 : 1) * s.blockMinutes,
         deadline: addDays(weekEnd, 1),
         earliest: from,
-        reason: `${st.newTopics} lezioni con argomenti nuovi questa settimana`,
+        reason: `Ripasso: ${lastLessons(st.newTopics)}`,
         priority: st.newTopics,
       });
     }
   }
   demands.push(...ripasso.sort((a, b) => b.priority - a.priority).slice(0, s.maxReviewBlocksPerWeek));
 
-  // Catch up on blocks marked "parziale" or "non fatto"
-  for (const c of data.carryOver ?? []) {
-    if (c.minutes <= 0) continue;
-    demands.push({
-      subject: c.subject,
-      kind: "recupero",
-      minutes: c.minutes,
-      deadline: addDays(weekEnd, 1),
-      earliest: from,
-      reason: c.reason,
-      priority: 50,
-    });
-  }
-
-  // Deadlines first (earliest deadline first), then recovery of subjects below target
   // Homework from ClasseViva always comes first, then tests, then recovery and review
   const rank = (d: Demand) => ({ compito: 0, verifica: 1, interrogazione: 1, recupero: 2, ripasso: 3 })[d.kind];
   return demands.sort((a, b) => rank(a) - rank(b) || a.deadline.localeCompare(b.deadline) || b.priority - a.priority);
 }
 
 /**
+ * Takes away the work already done (from past answers) and plans again what was not done.
+ * Recovery and review left over from the previous week come back as recovery.
+ */
+function applyHistory(demands: Demand[], history: PastBlock[], today: string, weekStart: string, s: PlannerSettings): Demand[] {
+  const byId = new Map(demands.map((d) => [d.id, d]));
+  const legacy = (b: PastBlock) =>
+    demands.find((d) => d.kind === b.kind && normalizeSubject(d.subject) === normalizeSubject(b.subject));
+  const missed = new Map<string, string[]>();
+  const carry = new Map<string, Demand>();
+
+  for (const b of history) {
+    if (b.date > today || (b.date === today && !b.status)) continue;
+    const len = blockLength(b);
+    const done = creditedMinutes(len, b.status);
+    const d = (b.demandId && byId.get(b.demandId)) || (!b.demandId ? legacy(b) : undefined);
+    if (d) {
+      d.minutes -= done;
+      if (done < len && b.date < today) missed.set(d.id, [...(missed.get(d.id) ?? []), b.date]);
+      continue;
+    }
+    // Recovery or review of an earlier week not done: catch up this week (only the last 7 days)
+    const fromEarlierWeek = b.date < weekStart && b.date >= addDays(today, -7) && today >= weekStart;
+    if (fromEarlierWeek && (b.kind === "recupero" || b.kind === "ripasso") && done < len) {
+      const id = `co:${normalizeSubject(b.subject)}`;
+      const c = carry.get(id) ?? {
+        id,
+        subject: b.subject,
+        kind: "recupero" as BlockKind,
+        minutes: 0,
+        deadline: addDays(weekStart, 7),
+        earliest: today,
+        reason: "Da recuperare dalla settimana scorsa",
+        priority: 50,
+      };
+      c.minutes += len - done;
+      carry.set(id, c);
+    }
+  }
+
+  for (const d of demands) {
+    const days = missed.get(d.id);
+    if (days && d.minutes > 0) {
+      d.reason += ` · riprogrammato (${dayList(days)} non svolto)`;
+      d.rescheduled = true;
+    }
+  }
+  const out = [...demands, ...carry.values()].filter((d) => d.minutes > s.blockMinutes / 3);
+  return out;
+}
+
+const dayList = (days: string[]) => [...new Set(days)].map((d) => dayLabel(d).split(" ").slice(0, 3).join(" ")).join(", ");
+
+/**
  * Builds the study plan for the week starting on `weekStart` (a Monday).
- * Days before `today` are not planned.
+ * Days before `today` show what was planned then (from `history`); from today on, the plan
+ * includes again whatever was not done.
  */
 export function planWeek(
   data: StudentData,
@@ -352,8 +377,14 @@ export function planWeek(
   const days = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
   const weekEnd = days[6];
   const from = today > weekStart ? today : weekStart;
-  const statuses = subjectStatuses(data, today);
+  const names = [...data.goals, ...data.grades, ...data.agenda].map((x) => x.subject);
+  const { lessons } = coherentLessons(data.lessons, names);
+  const checked: StudentData = { ...data, lessons };
+  const statuses = subjectStatuses(checked, today);
   const { byDay, busy } = commitmentsByDay(data, days);
+  const history = data.history ?? [];
+  // Today's blocks already answered stay where they are
+  const fixed = history.filter((b) => b.date === today && b.status && days.includes(b.date));
 
   // Free intervals per day
   const free = new Map<string, Interval[]>();
@@ -366,12 +397,24 @@ export function planWeek(
     for (const b of busy.get(d)!) {
       ivs = subtract(ivs, { start: b.start - s.bufferMinutes, end: b.end + s.bufferMinutes });
     }
-    free.set(d, ivs);
-    used.set(d, 0);
     initialFree.set(d, ivs.reduce((t, iv) => t + iv.end - iv.start, 0));
+    used.set(d, 0);
+    for (const b of fixed.filter((x) => x.date === d)) {
+      ivs = subtract(ivs, { start: toMinutes(b.start), end: toMinutes(b.end) + s.breakMinutes });
+      used.set(d, used.get(d)! + blockLength(b));
+      const key = `${d}|${normalizeSubject(b.subject)}`;
+      perSubject.set(key, (perSubject.get(key) ?? 0) + 1);
+    }
+    free.set(d, ivs);
   }
 
-  const blocks: StudyBlock[] = [];
+  const blocks: StudyBlock[] = fixed.map(({ status: _status, ...b }) => b);
+  for (const b of history) {
+    if (b.date < from && days.includes(b.date)) {
+      const { status: _status, ...rest } = b;
+      blocks.push(rest);
+    }
+  }
   const unmet: WeekPlan["unmet"] = [];
 
   const capacity = (d: string) => {
@@ -395,20 +438,17 @@ export function planWeek(
       end: toHHMM(end),
       subject: demand.subject,
       kind: demand.kind,
+      demandId: demand.id,
+      ...(demand.rescheduled ? { rescheduled: true } : {}),
       reason:
         (demand.kind === "recupero" || demand.kind === "ripasso") && nextLessonDay(demand.subject, d, s.timetable) === addDays(d, 1)
           ? `${demand.reason} · domani c'è lezione`
           : demand.reason,
-      topics: recentTopics(
-        demand.subject,
-        data.lessons,
-        data.agenda,
-        demand.kind === "recupero" || demand.kind === "ripasso" ? today : demand.deadline,
-      ),
     });
   };
 
-  for (const demand of buildDemands(data, statuses, from, weekEnd, s)) {
+  const demands = applyHistory(buildDemands(checked, statuses, from, weekStart, s), history, today, weekStart, s);
+  for (const demand of demands) {
     let remaining = Math.ceil(demand.minutes / s.blockMinutes);
     const eligible = days.filter((d) => d >= from && d >= demand.earliest && d < demand.deadline);
     while (remaining > 0) {
@@ -432,6 +472,8 @@ export function planWeek(
           const tb = nextLessonDay(demand.subject, b, s.timetable) === addDays(b, 1) ? 1 : 0;
           return tb - ta || capacity(b) - capacity(a) || a.localeCompare(b);
         }
+        // Work planned again goes as soon as possible
+        if (demand.rescheduled) return a.localeCompare(b);
         return b.localeCompare(a);
       });
       place(candidates[0], demand);
