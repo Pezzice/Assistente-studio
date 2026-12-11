@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { adaptiveLoad, defaultSettings, normalizeSubject, planWeek, recentTopics, subjectStatuses, weightedAverage } from "./planner";
+import { adaptiveLoad, defaultSettings, normalizeSubject, planWeek, subjectStatuses, weightedAverage } from "./planner";
 import { sampleData } from "./sample-data";
 import { addDays, romeToIso, toMinutes } from "./dates";
-import type { StudentData } from "./types";
+import type { PastBlock, StudentData } from "./types";
 
 const MON = "2026-11-30";
 
@@ -46,13 +46,22 @@ describe("planWeek with sample data", () => {
     const perDay = new Map<string, number>();
     for (const b of maths) perDay.set(b.date, (perDay.get(b.date) ?? 0) + 1);
     expect(Math.max(...perDay.values())).toBeLessThanOrEqual(defaultSettings.maxBlocksPerSubjectPerDay);
-    expect(maths[0].topics).toContain("Metodo di riduzione e Cramer");
+    expect(maths[0].reason).toContain("ripassa ");
   });
 
-  it("schedules homework before the due date", () => {
+  it("schedules homework before the due date, without the ClasseViva text", () => {
     const hw = blocks.filter((b) => b.kind === "compito");
     expect(hw.map((b) => b.subject).sort()).toEqual(["Fisica", "Lingua e letteratura italiana"]);
     for (const b of hw) expect(b.date < (b.subject === "Fisica" ? "2026-12-02" : "2026-12-04")).toBe(true);
+    for (const b of hw) {
+      expect(b.reason).toContain("ClasseViva");
+      expect(b.reason).not.toMatch(/pag\. 112|Promessi/);
+    }
+  });
+
+  it("never carries the lesson topics in the plan", () => {
+    const text = JSON.stringify(plan.days);
+    for (const l of data.lessons) expect(text).not.toContain(l.topic);
   });
 
   it("starts preparing next week's oral test", () => {
@@ -175,24 +184,66 @@ describe("homework", () => {
   });
 });
 
-describe("carry over", () => {
-  it("reschedules work left from blocks not done", () => {
+describe("answers on past blocks", () => {
+  const TUE = "2026-12-01";
+  const base = () => {
     const data = sampleData(MON);
+    data.commitments = [];
+    return data;
+  };
+  const mondayBlocks = () => planWeek(base(), MON, MON).days[0].blocks;
+  const withStatus = (status: PastBlock["status"]) => mondayBlocks().map((b) => ({ ...b, status }));
+  const minutesOf = (blocks: { start: string; end: string }[]) => blocks.reduce((t, b) => t + toMinutes(b.end) - toMinutes(b.start), 0);
+  const fromTuesday = (history: PastBlock[]) => {
+    const data = base();
+    data.history = history;
+    return planWeek(data, MON, TUE);
+  };
+
+  it("does not plan again work marked complete", () => {
+    const done = withStatus("completo");
+    const hwDone = done.filter((b) => b.kind === "compito").map((b) => b.demandId);
+    const plan = fromTuesday(done);
+    const later = plan.days.slice(1).flatMap((d) => d.blocks);
+    for (const id of hwDone) expect(later.some((b) => b.demandId === id)).toBe(false);
+    expect(later.some((b) => b.rescheduled)).toBe(false);
+    // Monday still shows what was planned
+    expect(plan.days[0].blocks).toHaveLength(done.length);
+  });
+
+  it("plans again work not done, partly done or never answered", () => {
+    const planned = mondayBlocks();
+    expect(planned.length).toBeGreaterThan(0);
+    for (const status of ["non fatto", null] as const) {
+      const later = fromTuesday(withStatus(status)).days.slice(1).flatMap((d) => d.blocks);
+      const again = later.filter((b) => b.rescheduled);
+      expect(again.length, String(status)).toBeGreaterThan(0);
+      expect(again[0].reason).toContain("riprogrammato");
+    }
+    const all = minutesOf(fromTuesday(withStatus(null)).days.slice(1).flatMap((d) => d.blocks));
+    const half = minutesOf(fromTuesday(withStatus("parziale")).days.slice(1).flatMap((d) => d.blocks));
+    const none = minutesOf(fromTuesday(withStatus("completo")).days.slice(1).flatMap((d) => d.blocks));
+    expect(all).toBeGreaterThanOrEqual(half);
+    expect(half).toBeGreaterThanOrEqual(none);
+    expect(all).toBeGreaterThan(none);
+  });
+
+  it("keeps today's confirmed blocks where they are", () => {
+    const today = planWeek(base(), MON, MON).days[0].blocks.map((b) => ({ ...b, status: "completo" as const }));
+    const data = base();
+    data.history = today.slice(0, 1);
+    const plan = planWeek(data, MON, MON);
+    expect(plan.days[0].blocks[0]).toMatchObject({ start: today[0].start, subject: today[0].subject });
+  });
+
+  it("brings last week's recovery not done into this week", () => {
+    const data = base();
     data.agenda = [];
     data.goals = [];
-    data.carryOver = [{ subject: "Storia e geografia", minutes: 45, reason: "Da recuperare: non fatto lunedì 30 nov" }];
-    const blocks = planWeek(data, MON, "2026-12-01").days.flatMap((d) => d.blocks);
+    data.history = [
+      { date: addDays(MON, -2), start: "15:00", end: "15:45", subject: "Storia e geografia", kind: "recupero", reason: "", demandId: `rec:${addDays(MON, -7)}|storia`, status: "non fatto" },
+    ];
+    const blocks = planWeek(data, MON, MON).days.flatMap((d) => d.blocks);
     expect(blocks.filter((b) => b.reason.startsWith("Da recuperare")).map((b) => b.subject)).toEqual(["Storia e geografia"]);
-  });
-});
-
-describe("recentTopics", () => {
-  it("takes topics since the last test", () => {
-    const d = sampleData(MON);
-    expect(recentTopics("Matematica", d.lessons, d.agenda, "2026-12-03")).toEqual([
-      "Problemi con i sistemi",
-      "Metodo di riduzione e Cramer",
-      "Sistemi lineari: metodo di sostituzione",
-    ]);
   });
 });

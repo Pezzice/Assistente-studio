@@ -12,7 +12,7 @@ const kindLabel: Record<BlockKind, string> = {
   interrogazione: "Interrogazione",
   compito: "Compiti",
   recupero: "Recupero",
-  ripasso: "Nuovi argomenti",
+  ripasso: "Ripasso",
 };
 
 const fmtGrade = (n: number | null) => (n === null ? "–" : n.toFixed(2).replace(".", ","));
@@ -40,6 +40,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ s
           <Link href={`/?settimana=${addDays(weekStart, -7)}`}>← Prec.</Link>
           <Link href="/">Oggi</Link>
           <Link href={`/?settimana=${addDays(weekStart, 7)}`}>Succ. →</Link>
+          <Link href="/famiglia">Stato e utilizzo</Link>
         </nav>
       </header>
 
@@ -112,12 +113,6 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ s
                     </div>
                     <div className="subject">{b.subject}</div>
                     <div className="reason">{b.reason}</div>
-                    {b.topics.length > 0 && (
-                      <details>
-                        <summary>Argomenti da ripassare</summary>
-                        <ul>{b.topics.map((t) => <li key={t}>{t}</li>)}</ul>
-                      </details>
-                    )}
                   </div>
                 ) : null,
               )}
