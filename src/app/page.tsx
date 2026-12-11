@@ -40,6 +40,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ s
           <Link href={`/?settimana=${addDays(weekStart, -7)}`}>← Prec.</Link>
           <Link href="/">Oggi</Link>
           <Link href={`/?settimana=${addDays(weekStart, 7)}`}>Succ. →</Link>
+          <Link href="/famiglia">Stato e utilizzo</Link>
         </nav>
       </header>
 

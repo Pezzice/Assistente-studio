@@ -6,6 +6,7 @@ import { fetchAgenda, fetchGrades, fetchLessons, login } from "@/lib/classeviva"
 import { addDays, dayLabel, mondayOf, romeParts, romeToIso, toMinutes, todayInRome, weekday } from "@/lib/dates";
 import { planWeek } from "@/lib/planner";
 import { coherentLessons } from "@/lib/topics";
+import type { SyncState, UsageSession } from "@/lib/family-sync";
 import type { AgendaItem, BlockKind, BlockStatus, PastBlock, StudentData, StudyBlock, WeekPlan } from "@/lib/types";
 import "./styles.css";
 
@@ -27,6 +28,8 @@ const KEYS = {
   cache: "assistente-studio-cache",
   feedback: "assistente-studio-feedback",
   snapshots: "assistente-studio-snapshots",
+  usage: "assistente-studio-usage",
+  session: "assistente-studio-session",
 };
 const app = document.getElementById("app")!;
 
@@ -157,6 +160,109 @@ function toConfirm(today: string): StudyBlock[] {
     .sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start));
 }
 
+// ---------- usage and sync with the web app ----------
+
+/**
+ * Every time the app comes to the foreground counts as one opening; the time in the foreground
+ * is its duration. The open session is saved every 15 s, so a closed app loses at most that.
+ */
+type OpenSession = { start: string; last: string };
+const usage = () => readJson<UsageSession[]>(KEYS.usage, []);
+
+function closeSession() {
+  const cur = readJson<OpenSession | null>(KEYS.session, null);
+  if (!cur) return;
+  const seconds = Math.max(0, Math.round((Date.parse(cur.last) - Date.parse(cur.start)) / 1000));
+  const oldest = new Date(Date.now() - 60 * 864e5).toISOString();
+  writeJson(KEYS.usage, [...usage().filter((u) => u.start >= oldest), { start: cur.start, seconds }]);
+  localStorage.removeItem(KEYS.session);
+}
+function openSession() {
+  closeSession();
+  const now = new Date().toISOString();
+  writeJson(KEYS.session, { start: now, last: now });
+}
+function touchSession() {
+  const cur = readJson<OpenSession | null>(KEYS.session, null);
+  if (cur && foreground) writeJson(KEYS.session, { ...cur, last: new Date().toISOString() });
+}
+
+function syncState(): SyncState | null {
+  const cache = loadCache();
+  if (!cache) return null;
+  const today = todayInRome();
+  const f = feedback();
+  const cur = readJson<OpenSession | null>(KEYS.session, null);
+  const open = cur ? [{ start: cur.start, seconds: Math.round((Date.now() - Date.parse(cur.start)) / 1000) }] : [];
+  return {
+    sentAt: new Date().toISOString(),
+    refreshedAt: Date.parse(cache.updatedAt) > 0 ? cache.updatedAt : null,
+    blocks: Object.entries(snapshots())
+      .filter(([d]) => d >= addDays(today, -28))
+      .flatMap(([, blocks]) =>
+        blocks.map((b) => ({
+          date: b.date,
+          start: b.start,
+          end: b.end,
+          subject: b.subject,
+          kind: b.kind,
+          status: f[blockKey(b)] ?? null,
+          ...(b.rescheduled ? { rescheduled: true } : {}),
+          ...(b.demandId ? { demandId: b.demandId } : {}),
+        })),
+      ),
+    // Subjects and dates only: the details stay on ClasseViva
+    homework: cache.agenda.filter((a) => a.kind === "compito" && a.date >= addDays(today, -28)).map((a) => ({ subject: a.subject, date: a.date })),
+    tests: cache.agenda
+      .filter((a) => (a.kind === "verifica" || a.kind === "interrogazione") && a.date >= addDays(today, -28))
+      .map((a) => ({ subject: a.subject, date: a.date, kind: a.kind as "verifica" | "interrogazione" })),
+    usage: [...usage(), ...open],
+  };
+}
+
+let syncTimer: ReturnType<typeof setTimeout> | undefined;
+/** Sends the state to the web app; quietly retried at the next change or opening. */
+function syncSoon(delay = 1500) {
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => void syncNow(), delay);
+}
+async function syncNow(keepalive = false) {
+  const s = await loadSettings();
+  const state = syncState();
+  if (!s?.server || !s.pin || !state) return;
+  try {
+    await fetch(`${s.server.replace(/\/$/, "")}/api/sync`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-family-pin": s.pin },
+      body: JSON.stringify(state),
+      keepalive,
+    });
+  } catch {
+    /* offline: next time */
+  }
+}
+
+// The WebView reports going to the background with visibilitychange, Capacitor also with pause/resume
+let foreground = true;
+function toForeground() {
+  if (foreground) return;
+  foreground = true;
+  openSession();
+  syncSoon();
+  void render();
+}
+function toBackground() {
+  if (!foreground) return;
+  foreground = false;
+  touchSession();
+  closeSession();
+  void syncNow(true);
+}
+document.addEventListener("visibilitychange", () => (document.visibilityState === "visible" ? toForeground() : toBackground()));
+document.addEventListener("resume", toForeground);
+document.addEventListener("pause", toBackground);
+setInterval(touchSession, 15000);
+
 // ---------- refresh with progress ----------
 
 type Step = { label: string; state: "todo" | "doing" | "done" | "error"; detail?: string };
@@ -243,6 +349,7 @@ async function refresh(s: Settings) {
   renderProgress(steps, true);
   refreshing = false;
   render();
+  syncSoon(0);
 }
 
 // ---------- views ----------
@@ -577,6 +684,7 @@ function bind(settings: Settings | null) {
       const st = b.dataset.status as BlockStatus;
       setFeedback(key, feedback()[key] === st ? null : st);
       render();
+      syncSoon();
     }),
   );
   document.getElementById("settings-form")?.addEventListener("submit", async (ev) => {
@@ -595,10 +703,12 @@ function bind(settings: Settings | null) {
 }
 
 async function start() {
+  openSession();
   const s = await loadSettings();
   await render();
   const cache = loadCache();
   if (s && (!cache || Date.now() - Date.parse(cache.updatedAt) > 3 * 36e5)) await refresh(s);
+  else syncSoon();
 }
 
 start();
