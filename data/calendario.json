@@ -1,32 +1,8 @@
 {
-  "updatedAt": "2026-12-14T05:37:51.050Z",
-  "from": "2026-12-14",
-  "to": "2027-01-18",
+  "updatedAt": "2026-12-21T05:38:23.327Z",
+  "from": "2026-12-21",
+  "to": "2027-01-25",
   "events": [
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-15T18:15:00.000Z",
-      "end": "2026-12-15T19:45:00.000Z"
-    },
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-16T17:00:00.000Z",
-      "end": "2026-12-16T18:30:00.000Z"
-    },
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-18T18:30:00.000Z",
-      "end": "2026-12-18T20:00:00.000Z"
-    },
-    {
-      "title": "Partita Basket U17 NSC-Corsico",
-      "allDay": false,
-      "start": "2026-12-20T14:00:00.000Z",
-      "end": "2026-12-20T16:00:00.000Z"
-    },
     {
       "title": "Vaccinazione Gabriele meningococco B seconda dose",
       "allDay": false,
@@ -110,6 +86,30 @@
       "allDay": false,
       "start": "2027-01-16T19:00:00.000Z",
       "end": "2027-01-16T20:00:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-19T18:15:00.000Z",
+      "end": "2027-01-19T19:45:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-20T17:00:00.000Z",
+      "end": "2027-01-20T18:30:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-22T18:30:00.000Z",
+      "end": "2027-01-22T20:00:00.000Z"
+    },
+    {
+      "title": "Partita Basket U17 Melegnano-Corsico",
+      "allDay": false,
+      "start": "2027-01-24T16:30:00.000Z",
+      "end": "2027-01-24T18:30:00.000Z"
     }
   ]
 }
