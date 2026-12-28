@@ -1,32 +1,8 @@
 {
-  "updatedAt": "2026-12-21T05:38:23.327Z",
-  "from": "2026-12-21",
-  "to": "2027-01-25",
+  "updatedAt": "2026-12-28T05:38:01.906Z",
+  "from": "2026-12-28",
+  "to": "2027-02-01",
   "events": [
-    {
-      "title": "Vaccinazione Gabriele meningococco B seconda dose",
-      "allDay": false,
-      "start": "2026-12-21T13:50:00.000Z",
-      "end": "2026-12-21T14:50:00.000Z"
-    },
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-22T18:15:00.000Z",
-      "end": "2026-12-22T19:45:00.000Z"
-    },
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-23T17:00:00.000Z",
-      "end": "2026-12-23T18:30:00.000Z"
-    },
-    {
-      "title": "Basket allenamenti U16",
-      "allDay": false,
-      "start": "2026-12-25T18:30:00.000Z",
-      "end": "2026-12-25T20:00:00.000Z"
-    },
     {
       "title": "Basket allenamenti U16",
       "allDay": false,
@@ -110,6 +86,30 @@
       "allDay": false,
       "start": "2027-01-24T16:30:00.000Z",
       "end": "2027-01-24T18:30:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-26T18:15:00.000Z",
+      "end": "2027-01-26T19:45:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-27T17:00:00.000Z",
+      "end": "2027-01-27T18:30:00.000Z"
+    },
+    {
+      "title": "Basket allenamenti U16",
+      "allDay": false,
+      "start": "2027-01-29T18:30:00.000Z",
+      "end": "2027-01-29T20:00:00.000Z"
+    },
+    {
+      "title": "Partita Basket U17",
+      "allDay": false,
+      "start": "2027-01-30T19:00:00.000Z",
+      "end": "2027-01-30T20:00:00.000Z"
     }
   ]
 }
